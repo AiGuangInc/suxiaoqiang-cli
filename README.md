@@ -71,9 +71,30 @@ sxq deploy                  # opens the project release confirmation page in you
 | `sxq config set\|get\|unset\|list` | Manage config. Keys: `host`, `lang` (`zh` / `en`), and project-level `push-branch` (default `main`). |
 | `sxq upgrade` | Upgrade the CLI to the latest version from npm. |
 
+## Excluding files from sync
+
+Create `.srignore` in the project root using Git ignore syntax. For example, to keep documentation and drafts local, add these two lines.
+
+```gitignore
+/docs/
+/update-drafts/
+```
+
+A match in either `.gitignore` or `.srignore` excludes the path. A `!` pattern only affects rules in
+the same file. Both rule files sync with the project and can be edited or deleted. Git ignores
+the rules in `.srignore`.
+
+- `sxq pull` processes both rule files first, even on the first pull. It skips downloading excluded
+  file contents and leaves existing local copies untouched.
+- **`sxq push` deletes excluded files from the current remote version**, even if the files were
+  never downloaded or the project only has a `.gitignore`. Review the `D` entries before confirming.
+  The `-y` option skips the standard prompt. Local copies and historical snapshots remain intact.
+- Built-in defaults such as `node_modules` and `dist` alone do not trigger remote cleanup.
+  Protected paths and database migrations retain their existing handling.
+
 ## Large-project synchronization
 
-All pulls, including the first pull, fetch the remote file list without contents. After local ignore
+All pulls, including the first pull, fetch the remote file list without contents. After project ignore
 rules are applied, required contents are downloaded by immutable rowKey with at most four concurrent
 requests, avoiding a single large full-content response. Incremental pulls also skip unchanged local
 file contents. Push scans use a disposable `.sxq/file-cache.json` to reuse verified
@@ -195,7 +216,7 @@ archived projects are not automatically enabled. `--prod` does not wait for inde
 
 ## Notes
 
-- **`.gitignore` support**: `pull` / `push` respect your project's `.gitignore` (plus built-in ignores like `node_modules`, `dist`, `.git`). Ignored files are never synced.
+- **Sync rules** are described in [Excluding files from sync](#excluding-files-from-sync). Pushing removes excluded files from the current remote version.
 - **Plugin skill isolation**: `.superun/skills/` is managed only by `sxq plugin skill` and plugin capability commands; it never enters the `pull` / `push` attachment manifest.
 - **Git local-file guard**: `pull`, `push`, and `db push` only operate on the configured `push-branch` and reject merge/rebase intermediate states, mismatched worktrees, or rewritten history. Non-Git projects skip these checks. Use `sxq config set push-branch master` to change the project branch; `-f` only ignores branch restrictions.
 - **Push plan confirmation**: `push` lists every added, modified, and deleted file and asks for `y/N` confirmation by default. `-y` means the list has been reviewed and accepted.
