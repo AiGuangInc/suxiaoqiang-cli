@@ -15,7 +15,7 @@ import { runPull } from './pull.js';
 import { preparePushPayload } from '../lib/push-payload.js';
 import { MIGRATIONS_DIR } from './db/push.js';
 import { debug, isDebug } from '../lib/debug.js';
-import { loadSyncIgnore, type SyncIgnore } from '../lib/ignore.js';
+import { isRuleFile, verifyRuleSources, type SyncIgnore } from '../lib/ignore.js';
 import { t } from '../lib/i18n.js';
 import { confirm } from '../lib/prompt.js';
 import { FileScanCache, MAX_SYNC_FILE_SIZE } from '../lib/file-cache.js';
@@ -108,18 +108,17 @@ async function validateLocalPlan(
   for (const file of files) {
     const path = join(process.cwd(), file.filename);
     if (file.deleted) {
-      if (existsSync(path)) throw new Error(t('push.localChangedAfterConfirm'));
+      // 由项目规则触发的删除仅作用于远端，本地文件可以继续存在。
+      if (!ig.excludes(file.filename) && existsSync(path)) throw new Error(t('push.localChangedAfterConfirm'));
       continue;
     }
     const current = await readFile(path, 'utf-8');
     if (current !== file.content) throw new Error(t('push.localChangedAfterConfirm'));
   }
+  await verifyRuleSources(ig.sources);
 }
 
-/**
- * 收集本地文件。Git 语义下 ignore 只排除未跟踪文件；manifest 中已 materialize 的路径
- * 即使后来命中 .gitignore，仍会继续参与 diff。
- */
+/** 项目规则对已跟踪路径也生效，内置默认项保留原本的跟踪语义。 */
 async function collectLocalFiles(
   dir: string,
   ig: SyncIgnore,
@@ -133,7 +132,7 @@ async function collectLocalFiles(
     const path = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (isProtectedPath(path)) continue;
     if (entry.isDirectory()) {
-      if (ig.ignoresDir(path) && !trackedDirectories.has(path)) continue;
+      if (ig.ignoresDir(path, trackedDirectories.has(path))) continue;
       files.push(...(await collectLocalFiles(
         join(dir, entry.name),
         ig,
@@ -142,7 +141,7 @@ async function collectLocalFiles(
         path
       )));
     } else if (entry.isFile()) {
-      if (!trackedPaths.has(path) && ig.ignores(path)) continue;
+      if (ig.ignores(path, trackedPaths.has(path))) continue;
       files.push(path);
     }
   }
@@ -214,7 +213,8 @@ export async function pushCommand(options: PushOptions = {}): Promise<void> {
       }
     }
 
-    const ig = await loadSyncIgnore();
+    const ig = pullResult.ignore;
+    await verifyRuleSources(ig.sources);
     const scanStarted = performance.now();
     const localPaths = await collectLocalFiles(
       process.cwd(),
@@ -248,7 +248,7 @@ export async function pushCommand(options: PushOptions = {}): Promise<void> {
       }
 
       const { content, hash } = scanned;
-      if (conflict && hasConflictMarker(content)) {
+      if ((conflict || isRuleFile(path)) && hasConflictMarker(content)) {
         unresolved.push(path);
         continue;
       }
@@ -280,12 +280,12 @@ export async function pushCommand(options: PushOptions = {}): Promise<void> {
       ...fileCache.stats,
     });
 
-    // 基线中已 materialize、当前不存在的路径是本地删除。
-    const deletedLocally = [...baseline.entries()]
-      .filter(([, meta]) => Boolean(meta.hash))
-      .map(([path]) => path)
-      .filter((path) => !localPathSet.has(path) && !isProtectedPath(path));
-    for (const path of deletedLocally) {
+    // 按远端清单规划删除。规则命中的路径即使从未下载过，也要在本次提交中移除。
+    const remoteDeletes = [...baseline.entries()]
+      .filter(([path, meta]) => !isProtectedPath(path) &&
+        (ig.excludes(path) || (meta.hash && !localPathSet.has(path))))
+      .map(([path]) => path);
+    for (const path of remoteDeletes) {
       const conflict = conflicts.get(path);
       if (conflict) {
         destructiveConflicts.push({
@@ -337,7 +337,7 @@ export async function pushCommand(options: PushOptions = {}): Promise<void> {
     debug('Push diff', {
       local: localPaths.length,
       toPush: toPush.map((file) => file.filename),
-      deletedLocally,
+      remoteDeletes,
       conflicts: [...conflicts.values()],
       skippedBinary,
       skippedLarge,

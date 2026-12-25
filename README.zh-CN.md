@@ -71,9 +71,26 @@ sxq deploy                  # 在浏览器中打开项目发布确认页
 | `sxq config set\|get\|unset\|list` | 管理配置。支持项：`host`、`lang`（`zh` / `en`）、项目级 `push-branch`（默认 `main`）。 |
 | `sxq upgrade` | 从 npm 升级 CLI 到最新版本。 |
 
+## 排除同步目录
+
+在项目根目录创建 `.srignore`，使用和 `.gitignore` 相同的语法。例如只想在本地保留项目文档和草稿，可以写入以下两行。
+
+```gitignore
+/docs/
+/update-drafts/
+```
+
+两份规则独立生效，任意一份命中就会排除该路径。`!` 只能取消同一份文件中的规则。
+两个规则文件本身随项目同步，可以正常编辑或删除。`.srignore` 不改变 Git 的行为。
+
+- `sxq pull` 先处理两份规则文件，首次拉取也会跳过被排除的文件正文，保留本地已有文件。
+- **`sxq push` 会删除远端当前版本中被排除的文件**，包括从未下载过的文件。即使项目只有 `.gitignore`，也会执行清理。
+  确认前请检查清单中的 `D` 项。使用 `-y` 会跳过普通确认。删除不影响本地文件和历史快照。
+- 仅命中内置默认项（如 `node_modules`、`dist`）不会触发主动清理。受保护目录及数据库迁移沿用原来的处理方式。
+
 ## 大项目同步
 
-首次和增量 pull 均先获取不含正文的远端文件清单，应用本地忽略规则后，再按不可变 rowKey
+首次和增量 pull 均先获取不含正文的远端文件清单，应用项目忽略规则后，再按不可变 rowKey
 最多并发下载 4 个所需文件的正文，避免一次返回全部正文导致大项目网关超时。增量 pull
 还会跳过远端未变化文件的本地正文读取。push 使用
 可丢弃的 `.sxq/file-cache.json` 缓存：文件元信息未变且已验证的哈希仍与远端基线一致时，
@@ -189,7 +206,7 @@ sxq db logs --type function --since 15m
 
 ## 说明
 
-- **支持 `.gitignore`**：`pull` / `push` 遵循项目根目录的 `.gitignore`（另有 `node_modules`、`dist`、`.git` 等内置规则），被忽略的文件不参与同步。
+- **同步规则**见[排除同步目录](#排除同步目录)。推送会清理远端命中项目规则的文件。
 - **插件技能隔离**：`.superun/skills/` 只由 `sxq plugin skill` 和插件能力命令管理，不进入 `pull` / `push` 的项目附件清单。
 - **Git 本地文件保护**：Git 项目的 `pull`、`push` 和 `db push` 默认只能在 `push-branch` 配置的分支执行，并阻止 merge/rebase 等中间状态、worktree 不匹配及非后继历史操作。非 Git 项目不执行这些检查。可用 `sxq config set push-branch master` 修改项目分支；`-f` 仅忽略分支限制。
 - **推送清单确认**：`push` 会列出全部新增、修改和删除文件，并默认要求 `y/N` 确认；`-y` 表示已检查清单并直接确认。

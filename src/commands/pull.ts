@@ -15,7 +15,9 @@ import {
 import { threeWayMerge } from '../lib/merge.js';
 import { logger } from '../lib/logger.js';
 import { debug, isDebug } from '../lib/debug.js';
-import { loadSyncIgnore, type SyncIgnore } from '../lib/ignore.js';
+import {
+  createSyncIgnore, isRuleFile, readRuleSources, RULE_FILES, verifyRuleSources, type SyncIgnore,
+} from '../lib/ignore.js';
 import { t } from '../lib/i18n.js';
 import type {
   AttachmentMeta,
@@ -63,8 +65,9 @@ async function readLocal(name: string): Promise<string | null> {
 export interface PullResult {
   conflicted: string[];
   snapshotId: string;
-  /** 本次服务端查询返回的完整附件路径，不受本地 .gitignore 过滤。 */
+  /** 本次服务端查询返回的完整附件路径，不受同步规则过滤。 */
   remoteFiles: string[];
+  ignore: SyncIgnore;
 }
 
 export interface RunPullOptions {
@@ -153,7 +156,6 @@ async function prefetchAttachmentContents(
 async function syncPull(
   sessionId: string,
   spinner: Ora,
-  ig: SyncIgnore,
   manifestForSession: Awaited<ReturnType<typeof loadManifest>>
 ): Promise<PullResult> {
   const isInitial = !manifestForSession || manifestForSession.sessionId !== sessionId;
@@ -161,10 +163,11 @@ async function syncPull(
   const listingStarted = performance.now();
   const result = await querySessionAttachmentsForSync({
     sessionId,
-    // 首次也只取清单，正文经本地过滤后按不可变 rowKey 并发下载，避免单次大响应超时。
+    // 首次也只取清单，正文经项目规则过滤后按不可变 rowKey 并发下载，避免单次大响应超时。
     withContent: false,
   });
-  if (result.snapshotId === null || result.snapshotId === undefined) {
+  const snapshotId = result.snapshotId;
+  if (snapshotId === null || snapshotId === undefined) {
     throw new Error(t('pull.snapshotMissing'));
   }
   debug('Pull remote listing', {
@@ -204,22 +207,16 @@ async function syncPull(
     ...conflicts.keys(),
   ]);
 
-  const pendingContents = remoteAttachments.filter((remote) => {
-    const base = baseline.get(remote.name);
-    const shouldMaterialize = Boolean(base?.hash) || !ig.ignores(remote.name);
-    const needsContent = !base || base.rowKey !== remote.rowKey || !base.hash;
-    return shouldMaterialize && needsContent && remote.content == null;
-  });
-  await prefetchAttachmentContents(sessionId, pendingContents, spinner);
+  const originalRules = await readRuleSources();
   const planningStarted = performance.now();
   let localReads = 0;
   const readForMerge = async (path: string): Promise<string | null> => {
-    const content = await readLocal(path);
+    const content = isRuleFile(path) ? originalRules[path] : await readLocal(path);
     if (content !== null) localReads++;
     return content;
   };
 
-  for (const path of [...paths].sort()) {
+  const planPath = async (path: string): Promise<void> => {
     const baseMeta = baseline.get(path);
     const remote = remoteByPath.get(path);
     const previousConflict = conflicts.get(path);
@@ -229,20 +226,20 @@ async function syncPull(
       // 已经记录过的远程删除冲突：用户删除本地副本即表示接受远程删除。
       if (!baseMeta && previousConflict?.type === 'remote-delete-local-modify') {
         if (localContent === null) conflicts.delete(path);
-        continue;
+        return;
       }
       if (!baseMeta) {
         conflicts.delete(path);
-        continue;
+        return;
       }
       // 未曾落盘的远端附件（例如被 ignore 的文件）删除时无需触碰本地。
       if (!baseMeta.hash) {
         conflicts.delete(path);
-        continue;
+        return;
       }
       if (localContent === null) {
         conflicts.delete(path);
-        continue;
+        return;
       }
       if (hashContent(localContent) === baseMeta.hash) {
         operations.push({ path, type: 'delete' });
@@ -254,27 +251,18 @@ async function syncPull(
           buildConflict(
             path,
             'remote-delete-local-modify',
-            result.snapshotId,
+            snapshotId,
             baseMeta
           )
         );
       }
-      continue;
+      return;
     }
 
     const remoteChanged = !baseMeta || baseMeta.rowKey !== remote.rowKey;
-    const needsFirstMaterialization = Boolean(baseMeta && !baseMeta.hash && !ig.ignores(path));
-    const shouldMaterialize = Boolean(baseMeta?.hash) || !ig.ignores(path);
-
-    // 新远端文件被忽略时只进入远端 tree，不写盘、不计算本地 hash。
-    if (!shouldMaterialize) {
-      remote.content = undefined;
-      continue;
-    }
-
     // 远端版本没变时，本地修改/删除都是尚未 push 的工作区状态；不要覆盖。
-    if (!remoteChanged && !needsFirstMaterialization) {
-      continue;
+    if (!remoteChanged && baseMeta?.hash) {
+      return;
     }
 
     // 只有需要合并或首次落盘时才读取本地正文；未变化文件保留工作区状态。
@@ -299,10 +287,10 @@ async function syncPull(
         operations.push({ path, type: 'write', content: merged.content });
         conflicts.set(
           path,
-          buildConflict(path, 'add-add', result.snapshotId, baseMeta, remote)
+          buildConflict(path, 'add-add', snapshotId, baseMeta, remote)
         );
       }
-      continue;
+      return;
     }
 
     if (localContent === null) {
@@ -315,17 +303,17 @@ async function syncPull(
         buildConflict(
           path,
           'local-delete-remote-modify',
-          result.snapshotId,
+          snapshotId,
           baseMeta,
           remote
         )
       );
-      continue;
+      return;
     }
 
     if (localContent === remoteContent) {
       conflicts.delete(path);
-      continue;
+      return;
     }
 
     const localChanged = hashContent(localContent) !== baseMeta.hash;
@@ -333,7 +321,7 @@ async function syncPull(
       operations.push({ path, type: 'write', content: remoteContent });
       updated.push(path);
       conflicts.delete(path);
-      continue;
+      return;
     }
 
     let baseContent: string | null = null;
@@ -363,13 +351,44 @@ async function syncPull(
     if (merged.conflicted) {
       conflicts.set(
         path,
-        buildConflict(path, 'content', result.snapshotId, baseMeta, remote)
+        buildConflict(path, 'content', snapshotId, baseMeta, remote)
       );
     } else {
       autoMerged.push(path);
       conflicts.delete(path);
     }
+  };
+
+  // 先按普通文件做三方合并，使用本次将写入工作树的规则。整个下载完成前不落盘。
+  const effectiveRules = { ...originalRules };
+  for (const name of RULE_FILES) {
+    if (paths.has(name)) await planPath(name);
   }
+  for (const op of operations) {
+    if (isRuleFile(op.path)) effectiveRules[op.path] = op.content ?? null;
+  }
+  const ig = createSyncIgnore(effectiveRules);
+  const activePaths: string[] = [];
+  const pendingContents: SessionAttachment[] = [];
+  for (const path of [...paths].sort()) {
+    if (isRuleFile(path)) continue;
+    const base = baseline.get(path);
+    const remote = remoteByPath.get(path);
+    if (ig.ignores(path, Boolean(base?.hash))) {
+      // 只在清单中保留远端版本。不能把远端删除传给本地，解除忽略后须重新核对正文。
+      baseline.delete(path);
+      if (remote) remote.content = undefined;
+      else conflicts.delete(path);
+      continue;
+    }
+    activePaths.push(path);
+    if (remote && remote.content == null && (!base?.hash || base.rowKey !== remote.rowKey)) {
+      pendingContents.push(remote);
+    }
+  }
+  await prefetchAttachmentContents(sessionId, pendingContents, spinner);
+  for (const path of activePaths) await planPath(path);
+  await verifyRuleSources(originalRules);
   debug('Pull merge planning', {
     ms: Math.round(performance.now() - planningStarted), paths: paths.size,
     localReads, operations: operations.length, conflicts: conflicts.size,
@@ -389,7 +408,7 @@ async function syncPull(
     schemaVersion: 2,
     sessionId,
     pulledAt: new Date().toISOString(),
-    snapshotId: result.snapshotId,
+    snapshotId,
     tree: buildAttachmentTree(remoteAttachments, baseline),
     conflicts: [...conflicts.values()].sort((a, b) => a.path.localeCompare(b.path)),
   });
@@ -438,7 +457,7 @@ async function syncPull(
     }
   }
 
-  return { conflicted, snapshotId: result.snapshotId, remoteFiles };
+  return { conflicted, snapshotId, remoteFiles, ignore: ig };
 }
 
 /** 执行一次拉取，供 pull 命令和 push 前置检查复用。 */
@@ -463,8 +482,7 @@ export async function runPull(
   if (!syncable) throw new Error(t('common.codeDownloadDenied'));
 
   spinner.text = manifest?.sessionId === sessionId ? t('pull.listing') : t('pull.fullPulling');
-  const ig = await loadSyncIgnore();
-  return syncPull(sessionId, spinner, ig, manifest);
+  return syncPull(sessionId, spinner, manifest);
 }
 
 export interface PullOptions {
